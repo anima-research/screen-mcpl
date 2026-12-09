@@ -14,28 +14,108 @@ const execFileP = promisify(execFile);
 
 export const PEEKABOO_BIN = process.env.PEEKABOO_BIN ?? 'peekaboo';
 
+function peekabooBin(bin?: string): string {
+  return bin ?? process.env.PEEKABOO_BIN ?? PEEKABOO_BIN;
+}
+
 export interface PbError { code?: string; message?: string; details?: string }
 export interface PbResult<T = unknown> { success: boolean; data?: T; error?: PbError }
 
-function parseJson(s: string): PbResult {
+function normalizePbResult(v: unknown): PbResult | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.success !== 'boolean') return undefined;
+  let error: PbError | undefined;
+  if (typeof o.error === 'string') {
+    error = { message: o.error };
+  } else if (o.error && typeof o.error === 'object' && !Array.isArray(o.error)) {
+    const e = o.error as Record<string, unknown>;
+    error = {
+      ...(typeof e.code === 'string' ? { code: e.code } : {}),
+      ...(typeof e.message === 'string' ? { message: e.message } : {}),
+      ...(typeof e.details === 'string' ? { details: e.details } : {}),
+    };
+  }
+  return { success: o.success, ...(o.data !== undefined ? { data: o.data } : {}), ...(error ? { error } : {}) };
+}
+
+/** Extract and validate a Peekaboo JSON envelope, tolerating leading/trailing log lines. */
+export function parsePbJson(s: string): PbResult | undefined {
   const t = s.trim();
-  const i = t.indexOf('{');
-  return JSON.parse(i >= 0 ? t.slice(i) : t) as PbResult;
+  if (!t) return undefined;
+  if (t.startsWith('{')) {
+    try {
+      const parsed = normalizePbResult(JSON.parse(t));
+      if (parsed) return parsed;
+    } catch { /* scan for embedded JSON object */ }
+  }
+  // Scan balanced top-level JSON objects from start to end, preferring the last valid envelope.
+  let lastValid: PbResult | undefined;
+  let i = 0;
+  while (i < t.length) {
+    const start = t.indexOf('{', i);
+    if (start < 0) break;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    for (let j = start; j < t.length; j++) {
+      const ch = t[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) { end = j; break; }
+      }
+    }
+    if (end > start) {
+      try {
+        const parsed = normalizePbResult(JSON.parse(t.slice(start, end + 1)));
+        if (parsed) lastValid = parsed;
+      } catch { /* not valid JSON; continue */ }
+      i = end + 1;
+    } else {
+      i = start + 1;
+    }
+  }
+  return lastValid;
 }
 
 /** Run a one-shot peekaboo command with --json and return its parsed envelope.
  *  Never throws: every failure mode becomes `{ success:false, error }`. */
-export async function pb<T = unknown>(args: string[], opts: { timeoutMs?: number } = {}): Promise<PbResult<T>> {
+export async function pb<T = unknown>(args: string[], opts: { timeoutMs?: number; bin?: string } = {}): Promise<PbResult<T>> {
+  const bin = peekabooBin(opts.bin);
+  const sub = args[0] ?? 'command';
   try {
-    const { stdout } = await execFileP(PEEKABOO_BIN, [...args, '--json'], {
+    const { stdout } = await execFileP(bin, [...args, '--json'], {
       timeout: opts.timeoutMs ?? 30_000, maxBuffer: 64 * 1024 * 1024,
     });
-    return parseJson(stdout) as PbResult<T>;
+    const parsed = parsePbJson(stdout);
+    if (!parsed) {
+      const msg = stdout.trim() ? `peekaboo ${sub} returned malformed JSON` : `peekaboo ${sub} returned empty output`;
+      return { success: false, error: { code: 'INVALID_JSON', message: msg } };
+    }
+    return parsed as PbResult<T>;
   } catch (e) {
-    const err = e as NodeJS.ErrnoException & { stdout?: string; stderr?: string; killed?: boolean };
-    if (err.stdout) { try { return parseJson(err.stdout) as PbResult<T>; } catch { /* fall through */ } }
-    if (err.code === 'ENOENT') return { success: false, error: { code: 'PEEKABOO_MISSING', message: `peekaboo binary not found (${PEEKABOO_BIN}). Install: brew install openclaw/tap/peekaboo` } };
-    if (err.killed) return { success: false, error: { code: 'TIMEOUT', message: `peekaboo ${args[0]} timed out` } };
+    const err = e as NodeJS.ErrnoException & { stdout?: string; stderr?: string; killed?: boolean; signal?: NodeJS.Signals | null };
+    if (err.stdout) {
+      const parsed = parsePbJson(err.stdout);
+      if (parsed && !parsed.success) return parsed as PbResult<T>;
+    }
+    if (err.stderr) {
+      const parsed = parsePbJson(err.stderr);
+      if (parsed && !parsed.success) return parsed as PbResult<T>;
+    }
+    if (err.code === 'ENOENT') return { success: false, error: { code: 'PEEKABOO_MISSING', message: `peekaboo binary not found (${bin}). Install: brew install openclaw/tap/peekaboo` } };
+    if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return { success: false, error: { code: 'MAX_BUFFER', message: `peekaboo ${sub} output exceeded buffer limit` } };
+    if (err.killed || err.code === 'ETIMEDOUT') return { success: false, error: { code: 'TIMEOUT', message: `peekaboo ${sub} timed out` } };
+    if (err.signal) return { success: false, error: { code: 'SIGNAL', message: (err.stderr ?? '').trim() || `peekaboo ${sub} killed by ${err.signal}` } };
     return { success: false, error: { code: 'EXEC', message: (err.stderr ?? '').trim() || err.message } };
   }
 }
@@ -49,11 +129,39 @@ export function errorText(r: PbResult): string {
 
 export interface Permissions { screenRecording: boolean; accessibility: boolean; error?: string }
 
-export async function permissions(): Promise<Permissions> {
-  const r = await pb<{ permissions?: Array<{ name: string; isGranted: boolean }> }>(['permissions'], { timeoutMs: 15_000 });
-  if (!r.success) return { screenRecording: false, accessibility: false, error: errorText(r) };
-  const has = (n: string) => r.data?.permissions?.find(p => p.name.toLowerCase().includes(n))?.isGranted === true;
-  return { screenRecording: has('screen'), accessibility: has('accessibility') };
+function entryGranted(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const o = entry as Record<string, unknown>;
+  if (typeof o.isGranted === 'boolean') return o.isGranted;
+  if (typeof o.granted === 'boolean') return o.granted;
+  if (typeof o.is_granted === 'boolean') return o.is_granted;
+  if (typeof o.status === 'string') return o.status.toLowerCase() === 'granted';
+  return false;
+}
+
+export async function permissions(opts: { timeoutMs?: number; bin?: string } = {}): Promise<Permissions> {
+  const r = await pb<Record<string, unknown>>(['permissions'], { timeoutMs: opts.timeoutMs ?? 15_000, bin: opts.bin });
+  if (!r.success) return { screenRecording: false, accessibility: false, error: errorText(r) || 'permissions check failed' };
+  const data = r.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { screenRecording: false, accessibility: false, error: 'unexpected permissions response' };
+  }
+  const perms = data.permissions;
+  if (Array.isArray(perms)) {
+    const has = (needle: string) => perms.some((p) => {
+      if (!p || typeof p !== 'object') return false;
+      const name = (p as Record<string, unknown>).name;
+      return typeof name === 'string' && name.toLowerCase().includes(needle) && entryGranted(p);
+    });
+    return { screenRecording: has('screen'), accessibility: has('accessibility') };
+  }
+  const obj = (perms && typeof perms === 'object' ? perms : data) as Record<string, unknown>;
+  const sr = obj.screenRecording ?? obj.screen_recording;
+  const ax = obj.accessibility;
+  if (typeof sr === 'boolean' || typeof ax === 'boolean') {
+    return { screenRecording: sr === true, accessibility: ax === true };
+  }
+  return { screenRecording: false, accessibility: false, error: 'unexpected permissions response' };
 }
 
 // ── Targets ──
@@ -103,6 +211,12 @@ export interface LiveOptions {
   activeFps: number;
   resolutionCap: number;
   maxFrames: number;
+  /** Override binary path (defaults to PEEKABOO_BIN env / 'peekaboo'). */
+  bin?: string;
+  /** Frame directory poll interval in ms (default 250). */
+  pollMs?: number;
+  /** Grace period between SIGTERM and SIGKILL on stop() in ms (default 3000). */
+  killGraceMs?: number;
 }
 
 export interface KeptFrame { index: number; path: string; at: number }
@@ -128,6 +242,7 @@ export interface LiveSession {
 export type StartLive = (o: LiveOptions, onFrame: (f: KeptFrame) => void) => LiveSession;
 
 const KEEP_RE = /^keep-(\d{4})\.png$/;
+const MAX_LIVE_STDOUT = 16 * 1024 * 1024;
 
 /**
  * Spawn `peekaboo capture live` into `o.dir` and hand each kept frame to
@@ -136,6 +251,7 @@ const KEEP_RE = /^keep-(\d{4})\.png$/;
  * decides what to do with it.
  */
 export const startLive: StartLive = (o, onFrame) => {
+  const bin = peekabooBin(o.bin);
   const args = [
     'capture', 'live', ...targetArgs(o.target),
     '--path', o.dir,
@@ -152,14 +268,20 @@ export const startLive: StartLive = (o, onFrame) => {
   ];
   let child: ChildProcess;
   try {
-    child = spawn(PEEKABOO_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
-    const err = e as Error;
-    return { pid: undefined, stop() {}, done: Promise.resolve({ ok: false, error: { code: 'SPAWN', message: err.message }, exitCode: null, signal: null }) };
+    const err = e as NodeJS.ErrnoException;
+    const code = err.code === 'ENOENT' ? 'PEEKABOO_MISSING' : 'SPAWN';
+    return { pid: undefined, stop() {}, done: Promise.resolve({ ok: false, error: { code, message: err.message }, exitCode: null, signal: null }) };
   }
   let stdout = '';
   let stderr = '';
-  child.stdout?.on('data', (d: Buffer) => { stdout += d.toString(); });
+  child.stdout?.on('data', (d: Buffer) => {
+    if (stdout.length < MAX_LIVE_STDOUT) {
+      stdout += d.toString();
+      if (stdout.length > MAX_LIVE_STDOUT) stdout = stdout.slice(-MAX_LIVE_STDOUT);
+    }
+  });
   child.stderr?.on('data', (d: Buffer) => { stderr += d.toString(); if (stderr.length > 64_000) stderr = stderr.slice(-32_000); });
 
   // Frames appear as keep-NNNN.png; a frame is ready once its size is stable
@@ -168,58 +290,100 @@ export const startLive: StartLive = (o, onFrame) => {
   const seen = new Set<number>();
   const sizes = new Map<number, number>();
   let polling = true;
-  const sweep = async (final: boolean) => {
+  let stoppedByCaller = false;
+  let stopping = false;
+  let finished = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let sweepInFlight: Promise<void> | null = null;
+
+  const sweepOnce = async (final: boolean) => {
+    if (!final && (!polling || stoppedByCaller)) return;
     let names: string[];
     try { names = await readdir(o.dir); } catch { return; }
+    const candidates: Array<{ index: number; name: string }> = [];
     for (const name of names) {
       const m = KEEP_RE.exec(name);
       if (!m) continue;
       const index = Number(m[1]);
+      if (!seen.has(index)) candidates.push({ index, name });
+    }
+    candidates.sort((a, b) => a.index - b.index);
+    for (const { index, name } of candidates) {
+      if (stoppedByCaller) return;
       if (seen.has(index)) continue;
       const p = join(o.dir, name);
       let size: number;
       try { size = (await stat(p)).size; } catch { continue; }
+      if (stoppedByCaller) return;
       if (size > 0 && (final || sizes.get(index) === size)) {
         seen.add(index);
         sizes.delete(index);
-        onFrame({ index, path: p, at: Date.now() });
+        try { onFrame({ index, path: p, at: Date.now() }); } catch { /* caller callback error must not break sweep */ }
       } else {
         sizes.set(index, size);
       }
     }
   };
-  const timer = setInterval(() => { if (polling) void sweep(false); }, 250);
+
+  const triggerSweep = () => {
+    if (!polling || stoppedByCaller || sweepInFlight) return;
+    sweepInFlight = sweepOnce(false).finally(() => { sweepInFlight = null; });
+  };
+
+  const timer = setInterval(triggerSweep, o.pollMs ?? 250);
 
   const done = new Promise<LiveOutcome>((resolve) => {
     const finish = async (exitCode: number | null, signal: NodeJS.Signals | null, spawnErr?: Error) => {
+      if (finished) return;
+      finished = true;
       polling = false;
       clearInterval(timer);
-      await sweep(true);
-      let parsed: PbResult<{ stats?: LiveStats; frames?: LiveFrameInfo[] }> | undefined;
-      try { parsed = parseJson(stdout) as typeof parsed; } catch { /* no JSON: crashed or killed */ }
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+      if (sweepInFlight) { try { await sweepInFlight; } catch { /* ignore */ } }
+      if (!stoppedByCaller && !spawnErr) await sweepOnce(true);
+      const parsed = parsePbJson(stdout) as PbResult<{ stats?: LiveStats; frames?: LiveFrameInfo[] }> | undefined;
       if (spawnErr) {
         const code = (spawnErr as NodeJS.ErrnoException).code === 'ENOENT' ? 'PEEKABOO_MISSING' : 'SPAWN';
         resolve({ ok: false, error: { code, message: spawnErr.message }, exitCode, signal });
+      } else if (stoppedByCaller) {
+        resolve({ ok: true, exitCode, signal });
       } else if (parsed?.success) {
         resolve({ ok: true, stats: parsed.data?.stats, frames: parsed.data?.frames, exitCode, signal });
       } else if (signal) {
-        resolve({ ok: true, exitCode, signal });
+        const detail = stderr.trim().split('\n').slice(-3).join(' | ');
+        resolve({ ok: false, error: { code: 'SIGNAL', message: detail || `peekaboo killed by ${signal}` }, exitCode, signal });
       } else {
-        const error: PbError = parsed?.error ?? { code: 'EXIT', message: stderr.trim().split('\n').slice(-3).join(' | ') || `peekaboo exited ${exitCode}` };
+        const stderrParsed = parsePbJson(stderr);
+        const error: PbError = parsed?.error ?? stderrParsed?.error ?? (
+          exitCode === 0
+            ? { code: 'INVALID_JSON', message: stdout.trim() ? 'peekaboo capture live returned malformed JSON' : 'peekaboo capture live returned empty output' }
+            : { code: 'EXIT', message: stderr.trim().split('\n').slice(-3).join(' | ') || `peekaboo exited ${exitCode}` }
+        );
         resolve({ ok: false, error, exitCode, signal });
       }
     };
     child.once('error', (e) => void finish(null, null, e));
-    child.once('exit', (code, signal) => void finish(code, signal));
+    child.once('close', (code, signal) => void finish(code, signal));
   });
 
   return {
     pid: child.pid,
     done,
     stop() {
+      stoppedByCaller = true;
+      polling = false;
+      clearInterval(timer);
+      if (stopping || finished) return;
+      stopping = true;
       if (child.exitCode !== null || child.signalCode !== null) return;
-      child.kill('SIGTERM');
-      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 3000).unref();
+      try { child.kill('SIGTERM'); } catch { /* gone */ }
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch { /* gone */ }
+        }
+      }, o.killGraceMs ?? 3000);
+      killTimer.unref?.();
     },
   };
 };
@@ -240,8 +404,9 @@ export async function ensureDaemon(log: (...a: unknown[]) => void): Promise<Perm
   if (Date.now() - lastDaemonRepair < 10 * 60_000) return before;
   lastDaemonRepair = Date.now();
   log('Screen Recording not granted to the current peekaboo daemon; relaunching it under Terminal.app');
+  const bin = peekabooBin();
   try {
-    await execFileP('osascript', ['-e', `tell application "Terminal" to do script "${PEEKABOO_BIN} daemon stop; ${PEEKABOO_BIN} daemon start; exit"`], { timeout: 15_000 });
+    await execFileP('osascript', ['-e', `tell application "Terminal" to do script "${bin} daemon stop; ${bin} daemon start; exit"`], { timeout: 15_000 });
   } catch (e) {
     log('osascript failed (Automation permission for Terminal?):', (e as Error).message);
     return before;
